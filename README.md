@@ -53,6 +53,8 @@ The eBPF ring buffer requires Linux 5.8 or newer.
 Build the user-space application (this also builds and embeds the eBPF program):
 
 ```shell
+cargo build --package ebpf-tui-ebpf --target bpfel-unknown-none -Z build-std=core
+
 cargo +nightly build --package ebpf-tui
 
 # List available network interfaces:

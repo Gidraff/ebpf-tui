@@ -34,6 +34,9 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+const PANEL_ACCENT: Color = Color::Rgb(193, 95, 60);
+const PANEL_NEUTRAL: Color = Color::Rgb(177, 173, 161);
+
 #[derive(Debug, Parser)]
 struct Opt {
     #[clap(short, long, default_value = "wlan0")]
@@ -150,12 +153,16 @@ async fn main() -> anyhow::Result<()> {
                 .split(area);
 
             let title = Paragraph::new(Line::from(vec![
-                Span::styled(" ebpf-tui ", Style::default().fg(Color::Green)),
-                Span::raw("│ XDP on: "),
-                Span::styled(iface.as_str(), Style::default().fg(Color::Yellow)),
-                Span::raw("  │  q to quit"),
+                Span::styled(" ebpf-tui ", Style::default().fg(PANEL_ACCENT)),
+                Span::styled("│ XDP on: ", Style::default().fg(PANEL_NEUTRAL)),
+                Span::styled(iface.as_str(), Style::default().fg(PANEL_ACCENT)),
+                Span::styled("  │  q to quit", Style::default().fg(PANEL_NEUTRAL)),
             ]))
-            .block(Block::default().borders(Borders::ALL));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(PANEL_ACCENT)),
+            );
             frame.render_widget(title, chunks[0]);
 
             let count_text = match packet_count {
@@ -168,11 +175,17 @@ async fn main() -> anyhow::Result<()> {
                 Span::styled(
                     count_text,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(PANEL_ACCENT)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]))
-            .block(Block::default().borders(Borders::ALL).title(" Packets "));
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(PANEL_ACCENT))
+                    .title(" Packets ")
+                    .title_style(Style::default().fg(PANEL_NEUTRAL)),
+            );
             frame.render_widget(counter, chunks[1]);
 
             let body = Layout::default()
@@ -219,7 +232,9 @@ async fn main() -> anyhow::Result<()> {
             let traffic = Paragraph::new(traffic_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Source / Destination "),
+                    .border_style(Style::default().fg(PANEL_ACCENT))
+                    .title(" Source / Destination ")
+                    .title_style(Style::default().fg(PANEL_NEUTRAL)),
             );
             frame.render_widget(traffic, body[0]);
 
@@ -245,7 +260,9 @@ async fn main() -> anyhow::Result<()> {
                 Paragraph::new(open_lines.into_iter().map(Line::from).collect::<Vec<_>>()).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(" Listening / Open Ports "),
+                        .border_style(Style::default().fg(PANEL_ACCENT))
+                        .title(" Listening / Open Ports ")
+                        .title_style(Style::default().fg(PANEL_NEUTRAL)),
                 );
             frame.render_widget(open_panel, body[1]);
         })?;
