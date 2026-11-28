@@ -11,6 +11,25 @@ env:
   RUSTUP_TOOLCHAIN: nightly
 
 jobs:
+  test:
+    name: eBPF unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install bpf-linker
+        run: |
+          cargo install cargo-binstall
+          cargo binstall -y bpf-linker
+
+      - name: Run eBPF unit tests
+        run: cargo test -p ebpf-tui-ebpf --bin ebpf-tui
+
   build:
     name: Build
     runs-on: ubuntu-latest

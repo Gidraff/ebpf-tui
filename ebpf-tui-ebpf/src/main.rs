@@ -1,5 +1,5 @@
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 use aya_ebpf::{
     bindings::xdp_action,
@@ -134,6 +134,136 @@ fn parse_ports(
         *((transport + 3) as *const u8)
     }]);
     Ok(xdp_action::XDP_PASS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_packet() -> PacketInfo {
+        PacketInfo {
+            src_ip: [0; 16],
+            dst_ip: [0; 16],
+            src_port: 0,
+            dst_port: 0,
+            ip_version: 0,
+            protocol: 0,
+        }
+    }
+
+    #[test]
+    fn parses_ipv4_udp_addresses_and_ports() {
+        let mut bytes = [0_u8; 28];
+        bytes[0] = 0x45;
+        bytes[9] = 17;
+        bytes[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        bytes[16..20].copy_from_slice(&[198, 51, 100, 2]);
+        bytes[20..24].copy_from_slice(&[0x1f, 0x90, 0x00, 0x35]);
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Ok(xdp_action::XDP_PASS));
+        assert_eq!(packet.ip_version, 4);
+        assert_eq!(packet.protocol, 17);
+        assert_eq!(&packet.src_ip[12..], &[192, 0, 2, 1]);
+        assert_eq!(&packet.dst_ip[12..], &[198, 51, 100, 2]);
+        assert_eq!(packet.src_port, 8080);
+        assert_eq!(packet.dst_port, 53);
+    }
+
+    #[test]
+    fn parses_ipv6_tcp_addresses_and_ports() {
+        let mut bytes = [0_u8; 60];
+        bytes[0] = 0x60;
+        bytes[6] = 6;
+        bytes[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        bytes[24..40]
+            .copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        bytes[40..44].copy_from_slice(&[0x01, 0xbb, 0xc0, 0x00]);
+        let mut packet = empty_packet();
+
+        let result = parse_ipv6(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Ok(xdp_action::XDP_PASS));
+        assert_eq!(packet.ip_version, 6);
+        assert_eq!(packet.protocol, 6);
+        assert_eq!(packet.src_ip, bytes[8..24]);
+        assert_eq!(packet.dst_ip, bytes[24..40]);
+        assert_eq!(packet.src_port, 443);
+        assert_eq!(packet.dst_port, 49152);
+    }
+
+    #[test]
+    fn non_tcp_udp_ipv4_packet_keeps_ports_zero() {
+        let mut bytes = [0_u8; 20];
+        bytes[0] = 0x45;
+        bytes[9] = 1;
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Ok(xdp_action::XDP_PASS));
+        assert_eq!(packet.protocol, 1);
+        assert_eq!(packet.src_port, 0);
+        assert_eq!(packet.dst_port, 0);
+    }
+
+    #[test]
+    fn rejects_truncated_ipv4_header() {
+        let bytes = [0_u8; 19];
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Err(1));
+    }
+
+    #[test]
+    fn rejects_invalid_ipv6_version() {
+        let bytes = [0_u8; 40];
+        let mut packet = empty_packet();
+
+        let result = parse_ipv6(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Err(1));
+    }
+
+    #[test]
+    fn rejects_truncated_transport_ports() {
+        let mut bytes = [0_u8; 22];
+        bytes[0] = 0x45;
+        bytes[9] = 6;
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Err(1));
+    }
 }
 
 #[cfg(not(test))]
