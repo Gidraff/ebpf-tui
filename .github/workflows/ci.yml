@@ -27,6 +27,9 @@ jobs:
           cargo install cargo-binstall
           cargo binstall -y bpf-linker
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Run eBPF unit tests
         run: cargo test -p ebpf-tui-ebpf --bin ebpf-tui
 
@@ -59,16 +62,8 @@ jobs:
           cargo install cargo-binstall
           cargo binstall -y bpf-linker
 
-      - name: Cache cargo registry & build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-build-
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
 
       # Builds ebpf-tui (TUI app) which also compiles
       # ebpf-tui-ebpf (eBPF kernel program) via build.rs
