@@ -63,6 +63,8 @@ jobs:
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
 
       - name: Install system dependencies
         run: |
@@ -77,6 +79,11 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
 
       # Builds ebpf-tui (TUI app) which also compiles
       # ebpf-tui-ebpf (eBPF kernel program) via build.rs
@@ -111,6 +118,8 @@ jobs:
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
 
       - name: Install system dependencies
         run: |
@@ -125,6 +134,11 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
 
       # eBPF programs can't be unit-tested normally — exclude them
       - name: Run tests

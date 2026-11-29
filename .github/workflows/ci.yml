@@ -26,13 +26,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install bpf-linker
-        run: |
-          if ! command -v cargo-binstall >/dev/null 2>&1; then
-            cargo install cargo-binstall
-          fi
-          if ! command -v bpf-linker >/dev/null 2>&1; then
-            cargo binstall -y bpf-linker
-          fi
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
 
       - name: Run eBPF unit tests
         run: cargo test -p ebpf-tui-ebpf --bin ebpf-tui
@@ -63,14 +59,10 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Install bpf-linker via binstall
-        run: |
-          if ! command -v cargo-binstall >/dev/null 2>&1; then
-            cargo install cargo-binstall
-          fi
-          if ! command -v bpf-linker >/dev/null 2>&1; then
-            cargo binstall -y bpf-linker
-          fi
+      - name: Install bpf-linker
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
 
       # Builds ebpf-tui (TUI app) which also compiles
       # ebpf-tui-ebpf (eBPF kernel program) via build.rs
