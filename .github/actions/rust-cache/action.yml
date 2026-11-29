@@ -1,0 +1,6 @@
+name: Rust cache
+description: Restore and save Rust build caches
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@v2

@@ -23,7 +23,7 @@ jobs:
           components: rust-src
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/rust-cache
 
       - name: Install bpf-linker
         uses: taiki-e/install-action@v2
@@ -57,7 +57,7 @@ jobs:
             linux-tools-$(uname -r) || true
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/rust-cache
 
       - name: Install bpf-linker
         uses: taiki-e/install-action@v2
