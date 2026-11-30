@@ -3,11 +3,10 @@ use std::ffi::CString;
 
 use anyhow::Context as _;
 use aya::programs::{Xdp, xdp::XdpMode};
-use clap::Parser;
 
 #[rustfmt::skip]
 use log::{debug, warn};
-use std::{convert::TryFrom, io, time::Duration};
+use std::{convert::TryFrom, fs, io, time::Duration};
 
 use aya::maps::ring_buf::RingBuf;
 use crossterm::{
@@ -26,21 +25,121 @@ use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
-#[derive(Debug, Parser)]
-struct Opt {
-    #[clap(short, long, default_value = "wlan0")]
-    iface: String,
+struct TerminalSession {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+}
+
+impl TerminalSession {
+    fn new() -> anyhow::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(error.into());
+        }
+
+        match Terminal::new(CrosstermBackend::new(stdout)) {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(error) => {
+                let _ = disable_raw_mode();
+                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                Err(error.into())
+            }
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
+fn available_interfaces() -> anyhow::Result<Vec<String>> {
+    let entries =
+        fs::read_dir("/sys/class/net").context("failed to enumerate network interfaces")?;
+    let mut interfaces = entries
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+        .context("failed to read network interface entry")?;
+    interfaces.sort_unstable();
+
+    if interfaces.is_empty() {
+        anyhow::bail!("no network interfaces found");
+    }
+
+    Ok(interfaces)
+}
+
+fn select_interface(interfaces: &[String]) -> anyhow::Result<Option<String>> {
+    let mut session = TerminalSession::new()?;
+    let mut selected = 0;
+
+    loop {
+        session.terminal.draw(|frame| {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(3)])
+                .split(frame.area());
+            let items = interfaces
+                .iter()
+                .map(|interface| ListItem::new(interface.as_str()))
+                .collect::<Vec<_>>();
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(PANEL_ACCENT))
+                        .title(" Select network interface "),
+                )
+                .highlight_style(
+                    Style::default()
+                        .fg(PANEL_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("> ");
+            let mut state = ListState::default().with_selected(Some(selected));
+            frame.render_stateful_widget(list, chunks[0], &mut state);
+            frame.render_widget(
+                Paragraph::new("Up/Down or j/k to select  Enter to monitor  q to quit")
+                    .block(Block::default().borders(Borders::ALL)),
+                chunks[1],
+            );
+        })?;
+
+        if event::poll(Duration::from_millis(100))? {
+            if let Event::Key(key) = event::read()? {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.checked_sub(1).unwrap_or(interfaces.len() - 1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = (selected + 1) % interfaces.len();
+                    }
+                    KeyCode::Enter => return Ok(Some(interfaces[selected].clone())),
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let opt = Opt::parse();
     env_logger::init();
+
+    let interfaces = available_interfaces()?;
+    let Some(iface) = select_interface(&interfaces)? else {
+        return Ok(());
+    };
 
     let rlim = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
@@ -78,8 +177,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── XDP attach ───
-    let Opt { iface } = opt;
-
     let program: &mut Xdp = ebpf.program_mut("ebpf_tui").unwrap().try_into()?;
     program.load()?;
 
@@ -89,11 +186,7 @@ async fn main() -> anyhow::Result<()> {
     program.attach(c_iface.as_c_str(), XdpMode::default())
         .context("failed to attach the XDP program with default flags - try changing XdpFlags::default() to XdpFlags::SKB_MODE")?;
 
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut session = TerminalSession::new()?;
     let mut packet_events = RingBuf::<aya::maps::MapData>::try_from(
         ebpf.take_map("PACKET_EVENTS")
             .context("PACKET_EVENTS ring buffer not found")?,
@@ -115,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
 
         let packet_count = read_packet_count(&mut ebpf);
 
-        terminal.draw(|frame| {
+        session.terminal.draw(|frame| {
             let area = frame.area();
 
             let chunks = Layout::default()
@@ -165,10 +258,6 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
 
     Ok(())
 }

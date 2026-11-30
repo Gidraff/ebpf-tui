@@ -57,15 +57,12 @@ cargo build --package ebpf-tui-ebpf --target bpfel-unknown-none -Z build-std=cor
 
 cargo +nightly build --package ebpf-tui
 
-# List available network interfaces:
-ifconfig -a
-
-# Run the debug binary as root, replacing eth0 with your interface:
-sudo ./target/debug/ebpf-tui --iface eth0
+# Run the debug binary as root and select an interface from the list:
+sudo ./target/debug/ebpf-tui
 ```
 
 To build a release binary instead, use `cargo +nightly build --release --package ebpf-tui`
-and run `sudo ./target/release/ebpf-tui --iface eth0`.
+and run `sudo ./target/release/ebpf-tui`, then select an interface from the list.
 
 ## License
 
