@@ -19,7 +19,7 @@ static PACKET_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 pub fn ebpf_tui(ctx: XdpContext) -> u32 {
     match try_ebpf_tui(ctx) {
         Ok(ret) => ret,
-        Err(_) => xdp_action::XDP_ABORTED,
+        Err(_) => xdp_action::XDP_PASS,
     }
 }
 
@@ -88,6 +88,13 @@ fn parse_ipv4(ip: usize, data_end: usize, packet: &mut PacketInfo) -> Result<u32
     for i in 0..4 {
         packet.src_ip[12 + i] = unsafe { *((ip + 12 + i) as *const u8) };
         packet.dst_ip[12 + i] = unsafe { *((ip + 16 + i) as *const u8) };
+    }
+
+    let frag_offset = u16::from_be_bytes([unsafe { *((ip + 6) as *const u8) }, unsafe {
+        *((ip + 7) as *const u8)
+    }]) & 0x1fff;
+    if frag_offset != 0 {
+        return Ok(xdp_action::XDP_PASS);
     }
 
     parse_ports(ip + ihl, data_end, protocol, packet)
@@ -254,6 +261,67 @@ mod tests {
         let mut bytes = [0_u8; 22];
         bytes[0] = 0x45;
         bytes[9] = 6;
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Err(1));
+    }
+
+    #[test]
+    fn skips_port_parsing_for_non_initial_ipv4_fragment() {
+        let mut bytes = [0_u8; 22];
+        bytes[0] = 0x45;
+        bytes[6] = 0x00;
+        bytes[7] = 0x01; // non-zero fragment offset
+        bytes[9] = 6;
+        bytes[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        bytes[16..20].copy_from_slice(&[198, 51, 100, 2]);
+        bytes[20..22].copy_from_slice(&[0x12, 0x34]);
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Ok(xdp_action::XDP_PASS));
+        assert_eq!(packet.ip_version, 4);
+        assert_eq!(packet.protocol, 6);
+        assert_eq!(packet.src_port, 0);
+        assert_eq!(packet.dst_port, 0);
+    }
+
+    #[test]
+    fn parses_ipv4_with_ip_options() {
+        let mut bytes = [0_u8; 28];
+        bytes[0] = 0x46; // IHL = 6 (24 bytes)
+        bytes[9] = 6;
+        bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        bytes[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        bytes[24..28].copy_from_slice(&[0x00, 0x50, 0xc3, 0x50]);
+        let mut packet = empty_packet();
+
+        let result = parse_ipv4(
+            bytes.as_ptr() as usize,
+            bytes.as_ptr() as usize + bytes.len(),
+            &mut packet,
+        );
+
+        assert_eq!(result, Ok(xdp_action::XDP_PASS));
+        assert_eq!(packet.src_port, 80);
+        assert_eq!(packet.dst_port, 50000);
+    }
+
+    #[test]
+    fn rejects_ipv4_with_ihl_smaller_than_20() {
+        let mut bytes = [0_u8; 20];
+        bytes[0] = 0x44; // IHL = 4 (16 bytes)
         let mut packet = empty_packet();
 
         let result = parse_ipv4(
