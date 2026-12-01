@@ -63,27 +63,28 @@ pub fn traffic_widget(store: &PacketStore) -> Paragraph<'static> {
 }
 
 pub fn open_ports_widget(store: &PacketStore) -> Paragraph<'static> {
-    let mut open_lines = store
-        .open_ports
-        .iter()
+    let mut open_ports = store.open_ports.iter().copied().collect::<Vec<_>>();
+    open_ports.sort_unstable();
+    open_ports.truncate(12);
+
+    let open_lines = open_ports
+        .into_iter()
         .map(|(protocol, port)| {
             let packets = store
                 .open_port_packets
-                .get(&(*protocol, *port))
+                .get(&(protocol, port))
                 .copied()
                 .unwrap_or(0);
-            format!(
+            Line::from(format!(
                 "{} {:>5}  packets: {}",
-                protocol_name(*protocol),
+                protocol_name(protocol),
                 port,
                 packets,
-            )
+            ))
         })
         .collect::<Vec<_>>();
-    open_lines.sort();
-    open_lines.truncate(12);
 
-    Paragraph::new(open_lines.into_iter().map(Line::from).collect::<Vec<_>>()).block(
+    Paragraph::new(open_lines).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(PANEL_ACCENT))

@@ -145,13 +145,21 @@ fn calculate_cpu_percent(previous: Option<CpuSnapshot>, current: Option<CpuSnaps
 
 fn read_memory_usage() -> Option<(u64, u64)> {
     let contents = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_memory_usage(&contents)
+}
+
+fn parse_memory_usage(contents: &str) -> Option<(u64, u64)> {
     let mut total = None;
     let mut available = None;
 
     for line in contents.lines() {
         let mut fields = line.split_whitespace();
-        let name = fields.next()?;
-        let value = fields.next()?.parse::<u64>().ok()?;
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(Ok(value)) = fields.next().map(str::parse::<u64>) else {
+            continue;
+        };
         match name {
             "MemTotal:" => total = Some(value * 1024),
             "MemAvailable:" => available = Some(value * 1024),
@@ -166,9 +174,14 @@ fn read_memory_usage() -> Option<(u64, u64)> {
 
 fn read_network_snapshot(interface: &str) -> Option<NetworkSnapshot> {
     let contents = fs::read_to_string("/proc/net/dev").ok()?;
+    parse_network_snapshot(&contents, interface)
+}
 
+fn parse_network_snapshot(contents: &str, interface: &str) -> Option<NetworkSnapshot> {
     for line in contents.lines().skip(2) {
-        let (name, values) = line.split_once(':')?;
+        let Some((name, values)) = line.split_once(':') else {
+            continue;
+        };
         if name.trim() != interface {
             continue;
         }
@@ -215,4 +228,70 @@ fn format_bytes(bytes: u64) -> String {
     }
 
     format!("{value:.1}{}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_meminfo_skipping_non_numeric_lines() {
+        let meminfo = "\
+MemTotal:        8000000 kB
+WeirdField:      non_numeric
+MemFree:         1000000 kB
+MemAvailable:    2000000 kB
+";
+        assert_eq!(
+            parse_memory_usage(meminfo),
+            Some((6_000_000 * 1024, 8_000_000 * 1024))
+        );
+    }
+
+    #[test]
+    fn parses_proc_net_dev_for_matching_interface() {
+        let net_dev = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:   1024      10    0    0    0     0          0         0     2048      20    0    0    0     0       0          0
+malformed line without colon
+  eth0: 100000     100    0    0    0     0          0         0   250000     200    0    0    0     0       0          0
+";
+        let snapshot = parse_network_snapshot(net_dev, "eth0").unwrap();
+        assert_eq!(snapshot.rx_bytes, 100_000);
+        assert_eq!(snapshot.tx_bytes, 250_000);
+        assert!(parse_network_snapshot(net_dev, "wlan0").is_none());
+    }
+
+    #[test]
+    fn calculates_cpu_and_network_rates() {
+        let prev_cpu = Some(CpuSnapshot {
+            idle: 100,
+            total: 200,
+        });
+        let curr_cpu = Some(CpuSnapshot {
+            idle: 125,
+            total: 300,
+        });
+        let pct = calculate_cpu_percent(prev_cpu, curr_cpu);
+        assert!((pct - 75.0).abs() < 1e-6);
+
+        let prev_net = Some(NetworkSnapshot {
+            rx_bytes: 1000,
+            tx_bytes: 2000,
+        });
+        let curr_net = Some(NetworkSnapshot {
+            rx_bytes: 3000,
+            tx_bytes: 6000,
+        });
+        assert_eq!(calculate_network_usage(prev_net, curr_net, 2.0), (1000, 2000));
+        assert_eq!(calculate_network_usage(prev_net, curr_net, 0.0), (0, 0));
+    }
+
+    #[test]
+    fn formats_byte_units() {
+        assert_eq!(format_bytes(512), "512.0B");
+        assert_eq!(format_bytes(2048), "2.0KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0MB");
+    }
 }
