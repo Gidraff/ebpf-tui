@@ -28,7 +28,7 @@ Inside the VM, install the system dependencies:
 ```shell
 sudo apt update
 
-sudo apt install -y rustup net-tools build-essential pkg-config libssl-dev
+sudo apt install -y rustup make net-tools build-essential pkg-config libssl-dev
 ```
 
 Install the nightly Rust toolchain and BPF target:
@@ -41,7 +41,7 @@ rustup target add bpfel-unknown-none --toolchain nightly
 cargo install bpf-linker
 ```
 
-## Build & Run
+## Build, Test & Run
 
 The application and its embedded eBPF program run on Linux. The XDP program attaches to the
 selected interface and passes packets on to the normal network stack. The dashboard shows the
@@ -50,19 +50,44 @@ open-ports panel reads listening TCP sockets and bound UDP sockets from `/proc/n
 periodically and counts observed packets whose source or destination port matches one of them.
 The eBPF ring buffer requires Linux 5.8 or newer.
 
-Build the user-space application (this also builds and embeds the eBPF program):
+Use the `Makefile` to build, test, and run:
 
 ```shell
-cargo build --package ebpf-tui-ebpf --target bpfel-unknown-none -Z build-std=core
+# List all available targets:
+make help
 
-cargo +nightly build --package ebpf-tui
+# Run unit tests (eBPF parser + userspace crates):
+make test
 
-# Run the debug binary as root and select an interface from the list:
-sudo ./target/debug/ebpf-tui
+# Build the debug binary (also builds and embeds the eBPF program):
+make build
+
+# Build and run as root, then select an interface from the list:
+make run
 ```
 
-To build a release binary instead, use `cargo +nightly build --release --package ebpf-tui`
-and run `sudo ./target/release/ebpf-tui`, then select an interface from the list.
+You can also pass `IFACE` and `MODE` (`auto`, `default`, `skb`, or `driver`) directly:
+
+```shell
+# Attach to a specific interface (auto tries default mode, then falls back to SKB):
+make run IFACE=eth0
+
+# Force generic SKB mode:
+make run IFACE=eth0 MODE=skb
+
+# Build and run the release binary instead:
+make release
+make run-release IFACE=eth0
+```
+
+To inspect active XDP attachments or lint/format the workspace:
+
+```shell
+make xdp-status
+make check
+make clippy
+make fmt-check
+```
 
 ## License
 
