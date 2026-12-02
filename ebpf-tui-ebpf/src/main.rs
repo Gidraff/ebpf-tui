@@ -3,17 +3,36 @@
 
 use aya_ebpf::{
     bindings::xdp_action,
-    macros::{map, xdp},
-    maps::{PerCpuArray, RingBuf},
-    programs::XdpContext,
+    helpers::{
+        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
+        bpf_probe_read_user_str_bytes,
+    },
+    macros::{map, tracepoint, xdp},
+    maps::{Array, PerCpuArray, RingBuf},
+    programs::{TracePointContext, XdpContext},
 };
-use ebpf_tui_common::PacketInfo;
+use ebpf_tui_common::{
+    PacketInfo, SYSCALL_ACCEPT4, SYSCALL_BIND, SYSCALL_CONNECT, SYSCALL_LISTEN, SYSCALL_OPENAT,
+    SYSCALL_OPENAT2, SYSCALL_SOCKET, SyscallEvent,
+};
 
 #[map]
 static PACKET_COUNT: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 #[map]
 static PACKET_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+#[map]
+static SYSCALL_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+#[map]
+static SYSCALL_SCRATCH: PerCpuArray<SyscallEvent> = PerCpuArray::with_max_entries(1, 0);
+
+#[map]
+static SELF_PID: Array<u32> = Array::with_max_entries(1, 0);
+
+#[map]
+static PRIV_FILTER: Array<u8> = Array::with_max_entries(1, 0);
 
 #[xdp]
 pub fn ebpf_tui(ctx: XdpContext) -> u32 {
@@ -24,7 +43,7 @@ pub fn ebpf_tui(ctx: XdpContext) -> u32 {
 }
 
 fn try_ebpf_tui(ctx: XdpContext) -> Result<u32, u32> {
-    if let Some(count) = unsafe { PACKET_COUNT.get_ptr_mut(0) } {
+    if let Some(count) = PACKET_COUNT.get_ptr_mut(0) {
         unsafe { *count += 1 };
     }
 
@@ -141,6 +160,158 @@ fn parse_ports(
         *((transport + 3) as *const u8)
     }]);
     Ok(xdp_action::XDP_PASS)
+}
+
+#[tracepoint]
+pub fn trace_openat(ctx: TracePointContext) -> u32 {
+    match try_trace_path_syscall(&ctx, SYSCALL_OPENAT, true) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+#[tracepoint]
+pub fn trace_openat2(ctx: TracePointContext) -> u32 {
+    match try_trace_path_syscall(&ctx, SYSCALL_OPENAT2, false) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+#[tracepoint]
+pub fn trace_socket(ctx: TracePointContext) -> u32 {
+    match try_trace_socket(&ctx) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+#[tracepoint]
+pub fn trace_bind(ctx: TracePointContext) -> u32 {
+    match try_trace_fd_syscall(&ctx, SYSCALL_BIND, false) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+#[tracepoint]
+pub fn trace_connect(ctx: TracePointContext) -> u32 {
+    match try_trace_fd_syscall(&ctx, SYSCALL_CONNECT, false) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+#[tracepoint]
+pub fn trace_listen(ctx: TracePointContext) -> u32 {
+    match try_trace_fd_syscall(&ctx, SYSCALL_LISTEN, true) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+#[tracepoint]
+pub fn trace_accept4(ctx: TracePointContext) -> u32 {
+    match try_trace_fd_syscall(&ctx, SYSCALL_ACCEPT4, false) {
+        Ok(ret) => ret,
+        Err(_) => 0,
+    }
+}
+
+fn try_trace_path_syscall(
+    ctx: &TracePointContext,
+    kind: u8,
+    read_flags: bool,
+) -> Result<u32, i64> {
+    let dfd = unsafe { ctx.read_at::<i64>(16)? };
+    let filename_ptr = unsafe { ctx.read_at::<usize>(24)? };
+    let flags = if read_flags {
+        unsafe { ctx.read_at::<u64>(32)? }
+    } else {
+        0
+    };
+    emit_syscall_event(kind, dfd, flags, 0, 0, filename_ptr)
+}
+
+fn try_trace_socket(ctx: &TracePointContext) -> Result<u32, i64> {
+    let family = unsafe { ctx.read_at::<u64>(16)? };
+    let sock_type = unsafe { ctx.read_at::<u64>(24)? };
+    let protocol = unsafe { ctx.read_at::<u64>(32)? };
+    emit_syscall_event(SYSCALL_SOCKET, -1, family, sock_type, protocol, 0)
+}
+
+fn try_trace_fd_syscall(
+    ctx: &TracePointContext,
+    kind: u8,
+    read_arg1: bool,
+) -> Result<u32, i64> {
+    let fd = unsafe { ctx.read_at::<i64>(16)? };
+    let arg1 = if read_arg1 {
+        unsafe { ctx.read_at::<u64>(24)? }
+    } else {
+        0
+    };
+    emit_syscall_event(kind, fd, arg1, 0, 0, 0)
+}
+
+fn emit_syscall_event(
+    kind: u8,
+    fd: i64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    filename_ptr: usize,
+) -> Result<u32, i64> {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let pid = (pid_tgid >> 32) as u32;
+    let tid = pid_tgid as u32;
+
+    if let Some(&self_pid) = SELF_PID.get(0)
+        && self_pid != 0
+        && pid == self_pid
+    {
+        return Ok(0);
+    }
+
+    let uid_gid = bpf_get_current_uid_gid();
+    let uid = uid_gid as u32;
+    let gid = (uid_gid >> 32) as u32;
+
+    let capture_all = PRIV_FILTER.get(0).copied().unwrap_or(0) != 0;
+    if !capture_all && uid != 0 {
+        return Ok(0);
+    }
+
+    let Some(ptr) = SYSCALL_SCRATCH.get_ptr_mut(0) else {
+        return Ok(0);
+    };
+    let event = unsafe { &mut *ptr };
+    event.fd = fd;
+    event.arg1 = arg1;
+    event.arg2 = arg2;
+    event.arg3 = arg3;
+    event.pid = pid;
+    event.tid = tid;
+    event.uid = uid;
+    event.gid = gid;
+    event.kind = kind;
+    event.path_len = 0;
+    event._pad = [0; 6];
+    event.comm = bpf_get_current_comm().unwrap_or([0; 16]);
+
+    if filename_ptr != 0
+        && let Ok(bytes) =
+            unsafe { bpf_probe_read_user_str_bytes(filename_ptr as *const u8, &mut event.path) }
+    {
+        event.path_len = bytes.len() as u8;
+    }
+
+    if let Some(mut entry) = SYSCALL_EVENTS.reserve::<SyscallEvent>(0) {
+        entry.write(*event);
+        entry.submit(0);
+    }
+
+    Ok(0)
 }
 
 #[cfg(test)]

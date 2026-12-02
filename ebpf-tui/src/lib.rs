@@ -1,5 +1,6 @@
 pub mod destination;
 pub mod packets;
+pub mod privileged;
 pub mod system_metrics;
 
 use ratatui::style::Color;

@@ -11,8 +11,8 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow};
-use aya::maps::ring_buf::RingBuf;
-use aya::programs::{Xdp, xdp::XdpMode};
+use aya::maps::{Array, ring_buf::RingBuf};
+use aya::programs::{TracePoint, Xdp, xdp::XdpMode};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
@@ -22,9 +22,12 @@ use ebpf_tui::{
     PANEL_ACCENT, PANEL_NEUTRAL,
     destination::{open_ports_widget, traffic_widget},
     packets::{PacketStore, packet_count_widget, read_packet_count},
+    privileged::{
+        PrivilegedStore, open_fds_widget, privileged_summary_widget, syscalls_widget,
+    },
     system_metrics::SystemMetrics,
 };
-use ebpf_tui_common::PacketInfo;
+use ebpf_tui_common::{PacketInfo, SyscallEvent};
 use log::debug;
 use ratatui::{
     Terminal,
@@ -77,10 +80,26 @@ enum AttachModePreference {
     Exact(AttachedXdpMode),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveTab {
+    Network,
+    Privileged,
+}
+
+impl ActiveTab {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Network => Self::Privileged,
+            Self::Privileged => Self::Network,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
     iface: Option<String>,
     mode: AttachModePreference,
+    initial_tab: ActiveTab,
     show_help: bool,
 }
 
@@ -89,6 +108,7 @@ impl Default for CliOptions {
         Self {
             iface: None,
             mode: AttachModePreference::Auto,
+            initial_tab: ActiveTab::Network,
             show_help: false,
         }
     }
@@ -131,6 +151,18 @@ where
                     ),
                 };
             }
+            "--view" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| anyhow!("missing value for --view"))?;
+                options.initial_tab = match value.as_str() {
+                    "network" => ActiveTab::Network,
+                    "privileged" => ActiveTab::Privileged,
+                    other => anyhow::bail!(
+                        "unsupported view '{other}'; expected one of: network, privileged"
+                    ),
+                };
+            }
             other => {
                 anyhow::bail!("unknown argument '{other}' (run with --help for usage)");
             }
@@ -149,21 +181,26 @@ fn print_usage() {
          \x20     --mode <auto|default|skb|driver>\n\
          \x20                                XDP attach mode (default: auto, falls back to skb)\n\
          \x20     --skb                      Shorthand for --mode skb\n\
+         \x20     --view <network|privileged>\n\
+         \x20                                Initial dashboard tab (default: network)\n\
          \x20 -h, --help                     Print help"
     );
 }
 
-fn is_ebusy(err: &anyhow::Error) -> bool {
+fn is_xdp_conflict(err: &anyhow::Error) -> bool {
     if err.chain().any(|cause| {
-        cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|io_err| io_err.raw_os_error() == Some(libc::EBUSY))
+        cause.downcast_ref::<io::Error>().is_some_and(|io_err| {
+            matches!(io_err.raw_os_error(), Some(libc::EBUSY | libc::EEXIST))
+        })
     }) {
         return true;
     }
 
     let message = format!("{err:#}");
-    message.contains("Device or resource busy") || message.contains("os error 16")
+    message.contains("Device or resource busy")
+        || message.contains("os error 16")
+        || message.contains("File exists")
+        || message.contains("os error 17")
 }
 
 fn ebusy_hint(iface: &str) -> String {
@@ -185,7 +222,7 @@ where
 {
     match preference {
         AttachModePreference::Exact(mode) => attach_fn(mode).map(|link| (mode, link)).map_err(|err| {
-            if is_ebusy(&err) {
+            if is_xdp_conflict(&err) {
                 err.context(format!(
                     "failed to attach XDP program to '{iface}' in {mode} mode. {}",
                     ebusy_hint(iface)
@@ -205,7 +242,7 @@ where
             Err(default_err) => match attach_fn(AttachedXdpMode::Skb) {
                 Ok(link) => Ok((AttachedXdpMode::Skb, link)),
                 Err(skb_err) => {
-                    if is_ebusy(&default_err) || is_ebusy(&skb_err) {
+                    if is_xdp_conflict(&default_err) || is_xdp_conflict(&skb_err) {
                         Err(skb_err.context(format!(
                             "failed to attach XDP program to '{iface}' in default mode ({default_err:#}) and XdpMode::Skb fallback. {}",
                             ebusy_hint(iface)
@@ -247,17 +284,38 @@ fn select_action_for_key(key: KeyEvent) -> SelectAction {
     }
 }
 
-fn should_quit_dashboard(key: KeyEvent) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DashboardAction {
+    None,
+    ToggleTab,
+    SwitchTab(ActiveTab),
+    CycleFdFilter,
+    ToggleUidScope,
+    RefreshPrivileged,
+    ScrollUp,
+    ScrollDown,
+    Quit,
+}
+
+fn dashboard_action_for_key(key: KeyEvent) -> DashboardAction {
     if key.kind != KeyEventKind::Press {
-        return false;
+        return DashboardAction::None;
     }
 
     match key.code {
         KeyCode::Char('c') | KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            true
+            DashboardAction::Quit
         }
-        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => true,
-        _ => false,
+        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => DashboardAction::Quit,
+        KeyCode::Tab => DashboardAction::ToggleTab,
+        KeyCode::Char('1') => DashboardAction::SwitchTab(ActiveTab::Network),
+        KeyCode::Char('2') => DashboardAction::SwitchTab(ActiveTab::Privileged),
+        KeyCode::Char('f') => DashboardAction::CycleFdFilter,
+        KeyCode::Char('u') => DashboardAction::ToggleUidScope,
+        KeyCode::Char('r') => DashboardAction::RefreshPrivileged,
+        KeyCode::Up | KeyCode::Char('k') => DashboardAction::ScrollUp,
+        KeyCode::Down | KeyCode::Char('j') => DashboardAction::ScrollDown,
+        _ => DashboardAction::None,
     }
 }
 
@@ -403,6 +461,43 @@ fn spawn_shutdown_watcher() -> Arc<AtomicBool> {
     shutdown
 }
 
+fn attach_syscall_tracepoints(ebpf: &mut aya::Ebpf) {
+    const TRACEPOINTS: [(&str, &str, &str); 7] = [
+        ("trace_openat", "syscalls", "sys_enter_openat"),
+        ("trace_openat2", "syscalls", "sys_enter_openat2"),
+        ("trace_socket", "syscalls", "sys_enter_socket"),
+        ("trace_bind", "syscalls", "sys_enter_bind"),
+        ("trace_connect", "syscalls", "sys_enter_connect"),
+        ("trace_listen", "syscalls", "sys_enter_listen"),
+        ("trace_accept4", "syscalls", "sys_enter_accept4"),
+    ];
+
+    for (prog_name, category, tp_name) in TRACEPOINTS {
+        let Some(program) = ebpf.program_mut(prog_name) else {
+            continue;
+        };
+        match TryInto::<&mut TracePoint>::try_into(program) {
+            Ok(tp) => {
+                if let Err(err) = tp.load().and_then(|_| tp.attach(category, tp_name)) {
+                    debug!("skipping tracepoint {category}/{tp_name}: {err}");
+                }
+            }
+            Err(err) => {
+                debug!("unexpected program type for {prog_name}: {err}");
+            }
+        }
+    }
+}
+
+fn set_priv_filter(ebpf: &mut aya::Ebpf, capture_all_uids: bool) {
+    if let Some(map) = ebpf.map_mut("PRIV_FILTER")
+        && let Ok(mut filter_map) = Array::<_, u8>::try_from(map)
+    {
+        let value = u8::from(capture_all_uids);
+        let _ = filter_map.set(0, &value, 0);
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
@@ -466,6 +561,12 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(map) = ebpf.map_mut("SELF_PID") {
+        let mut self_pid_map = Array::<_, u32>::try_from(map)?;
+        self_pid_map.set(0, &std::process::id(), 0)?;
+    }
+    attach_syscall_tracepoints(&mut ebpf);
+
     // ── XDP attach ───
     let program: &mut Xdp = ebpf.program_mut("ebpf_tui").unwrap().try_into()?;
     program.load()?;
@@ -483,8 +584,14 @@ async fn main() -> anyhow::Result<()> {
         ebpf.take_map("PACKET_EVENTS")
             .context("PACKET_EVENTS ring buffer not found")?,
     )?;
+    let mut syscall_events = RingBuf::<aya::maps::MapData>::try_from(
+        ebpf.take_map("SYSCALL_EVENTS")
+            .context("SYSCALL_EVENTS ring buffer not found")?,
+    )?;
     let mut packets = PacketStore::new();
+    let mut privileged = PrivilegedStore::new(std::process::id());
     let mut system_metrics = SystemMetrics::new(&iface);
+    let mut active_tab = options.initial_tab;
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -504,31 +611,64 @@ async fn main() -> anyhow::Result<()> {
             drained += 1;
         }
 
+        let mut drained_syscalls = 0;
+        while drained_syscalls < MAX_RINGBUF_EVENTS_PER_TICK {
+            let Some(item) = syscall_events.next() else {
+                break;
+            };
+            if item.len() == std::mem::size_of::<SyscallEvent>() {
+                let event =
+                    unsafe { std::ptr::read_unaligned(item.as_ptr().cast::<SyscallEvent>()) };
+                privileged.record_syscall(&event);
+            }
+            drained_syscalls += 1;
+        }
+
         packets.refresh_open_ports();
+        privileged.refresh_if_due();
         system_metrics.refresh(&iface);
 
         let packet_count = read_packet_count(&mut ebpf);
 
         session.terminal.draw(|frame| {
             let area = frame.area();
+            let second_row_height = match active_tab {
+                ActiveTab::Network => 5,
+                ActiveTab::Privileged => 3,
+            };
 
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(3),
-                    Constraint::Length(5),
+                    Constraint::Length(second_row_height),
                     Constraint::Min(0),
                 ])
                 .split(area);
 
+            let net_style = if active_tab == ActiveTab::Network {
+                Style::default()
+                    .fg(PANEL_ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(PANEL_NEUTRAL)
+            };
+            let priv_style = if active_tab == ActiveTab::Privileged {
+                Style::default()
+                    .fg(PANEL_ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(PANEL_NEUTRAL)
+            };
+
             let title = Paragraph::new(Line::from(vec![
                 Span::styled(" ebpf-tui ", Style::default().fg(PANEL_ACCENT)),
                 Span::styled(
-                    format!("│ XDP ({attached_mode}) on: "),
-                    Style::default().fg(PANEL_NEUTRAL),
+                    format!("│ [1] Network ({attached_mode}:{iface})  "),
+                    net_style,
                 ),
-                Span::styled(iface.as_str(), Style::default().fg(PANEL_ACCENT)),
-                Span::styled("  │  q / Ctrl+C to quit", Style::default().fg(PANEL_NEUTRAL)),
+                Span::styled("[2] Privileged Files & Syscalls  ", priv_style),
+                Span::styled("│ Tab switch  q/Ctrl+C quit", Style::default().fg(PANEL_NEUTRAL)),
             ]))
             .block(
                 Block::default()
@@ -537,30 +677,68 @@ async fn main() -> anyhow::Result<()> {
             );
             frame.render_widget(title, chunks[0]);
 
-            let counter_row = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-                .split(chunks[1]);
+            match active_tab {
+                ActiveTab::Network => {
+                    let counter_row = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+                        .split(chunks[1]);
 
-            frame.render_widget(packet_count_widget(packet_count), counter_row[0]);
-            frame.render_widget(system_metrics.widget(), counter_row[1]);
+                    frame.render_widget(packet_count_widget(packet_count), counter_row[0]);
+                    frame.render_widget(system_metrics.widget(), counter_row[1]);
 
-            let body = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-                .split(chunks[2]);
+                    let body = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+                        .split(chunks[2]);
 
-            frame.render_widget(traffic_widget(&packets), body[0]);
-            frame.render_widget(open_ports_widget(&packets), body[1]);
+                    frame.render_widget(traffic_widget(&packets), body[0]);
+                    frame.render_widget(open_ports_widget(&packets), body[1]);
+                }
+                ActiveTab::Privileged => {
+                    frame.render_widget(privileged_summary_widget(&privileged), chunks[1]);
+
+                    let body = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+                        .split(chunks[2]);
+
+                    frame.render_widget(open_fds_widget(&privileged), body[0]);
+                    frame.render_widget(syscalls_widget(&privileged), body[1]);
+                }
+            }
         })?;
 
         if event::poll(Duration::from_millis(100))? {
             let mut should_quit = false;
             loop {
                 if let Event::Key(key) = event::read()? {
-                    if should_quit_dashboard(key) {
-                        should_quit = true;
-                        break;
+                    match dashboard_action_for_key(key) {
+                        DashboardAction::Quit => {
+                            should_quit = true;
+                            break;
+                        }
+                        DashboardAction::ToggleTab => active_tab = active_tab.toggle(),
+                        DashboardAction::SwitchTab(tab) => active_tab = tab,
+                        DashboardAction::CycleFdFilter if active_tab == ActiveTab::Privileged => {
+                            privileged.cycle_filter();
+                        }
+                        DashboardAction::ToggleUidScope if active_tab == ActiveTab::Privileged => {
+                            privileged.capture_all_uids = !privileged.capture_all_uids;
+                            set_priv_filter(&mut ebpf, privileged.capture_all_uids);
+                        }
+                        DashboardAction::RefreshPrivileged
+                            if active_tab == ActiveTab::Privileged =>
+                        {
+                            privileged.refresh_now();
+                        }
+                        DashboardAction::ScrollUp if active_tab == ActiveTab::Privileged => {
+                            privileged.scroll_up();
+                        }
+                        DashboardAction::ScrollDown if active_tab == ActiveTab::Privileged => {
+                            privileged.scroll_down();
+                        }
+                        _ => {}
                     }
                 }
                 if !event::poll(Duration::ZERO)? {
@@ -582,12 +760,15 @@ mod tests {
 
     #[test]
     fn parses_cli_options() {
-        let opts = parse_cli_args(["ebpf-tui", "--iface", "eth0", "--skb"]).unwrap();
+        let opts =
+            parse_cli_args(["ebpf-tui", "--iface", "eth0", "--skb", "--view", "privileged"])
+                .unwrap();
         assert_eq!(
             opts,
             CliOptions {
                 iface: Some("eth0".to_string()),
                 mode: AttachModePreference::Exact(AttachedXdpMode::Skb),
+                initial_tab: ActiveTab::Privileged,
                 show_help: false,
             }
         );
@@ -598,11 +779,13 @@ mod tests {
             CliOptions {
                 iface: Some("veth0".to_string()),
                 mode: AttachModePreference::Exact(AttachedXdpMode::Driver),
+                initial_tab: ActiveTab::Network,
                 show_help: false,
             }
         );
 
         assert!(parse_cli_args(["ebpf-tui", "--mode", "invalid"]).is_err());
+        assert!(parse_cli_args(["ebpf-tui", "--view", "invalid"]).is_err());
         assert!(parse_cli_args(["ebpf-tui", "--iface"]).is_err());
     }
 
@@ -654,18 +837,33 @@ mod tests {
     }
 
     #[test]
-    fn key_handlers_support_ctrl_c_and_ignore_releases() {
+    fn key_handlers_support_ctrl_c_tabs_and_ignore_releases() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(select_action_for_key(ctrl_c), SelectAction::Quit);
-        assert!(should_quit_dashboard(ctrl_c));
+        assert_eq!(dashboard_action_for_key(ctrl_c), DashboardAction::Quit);
 
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(select_action_for_key(esc), SelectAction::Quit);
-        assert!(should_quit_dashboard(esc));
+        assert_eq!(dashboard_action_for_key(esc), DashboardAction::Quit);
+
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(dashboard_action_for_key(tab), DashboardAction::ToggleTab);
+
+        let key_2 = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(
+            dashboard_action_for_key(key_2),
+            DashboardAction::SwitchTab(ActiveTab::Privileged)
+        );
+
+        let key_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+        assert_eq!(
+            dashboard_action_for_key(key_f),
+            DashboardAction::CycleFdFilter
+        );
 
         let mut release_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
         release_q.kind = KeyEventKind::Release;
         assert_eq!(select_action_for_key(release_q), SelectAction::None);
-        assert!(!should_quit_dashboard(release_q));
+        assert_eq!(dashboard_action_for_key(release_q), DashboardAction::None);
     }
 }
